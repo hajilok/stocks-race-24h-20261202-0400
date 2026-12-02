@@ -3,43 +3,48 @@
 // every decision is a pure function of the bars and fills seen so far
 // (no clock, no randomness, no environment).
 //
-// The dev window is a slow drift upward with wide intraday ranges and
-// almost no follow-through on 1-minute signals, so fast crossovers churn
-// money away in fees (every active baseline loses on it). This bot
-// therefore barely trades the noise and instead does two things:
+// The dev window is a slow drift with wide intraday ranges in the two
+// single names and almost no follow-through on 1-minute signals: every
+// fast active baseline loses money on it, and slow momentum rotation
+// flips sign when its lookback moves. What is stable across parameter
+// neighbours is dip-buying: tokenized-stock pool prices that fall half a
+// percent under their recent high tend to revert toward the underlying.
+// This bot therefore does two things:
 //
-//   CORE  In two tranches (6.25% of equity per symbol on the first
-//         tradable batch, the same again three hours later) it buys each
-//         of the four symbols and holds them to the end of the window,
-//         riding the drift. Eight trades, no timing risk.
-//   SWING On a dip of 0.25% or more under the symbol's 120-bar high it
-//         buys 20% of equity, adds 10% more if the price falls a further
-//         0.8% under its own entry, and sells the swing in tranches:
-//         a third at +1.0%, half of what is left at +2.0%, the rest at
-//         +3.0%; a fall of 1.5% under entry sells the whole swing.
-//         Tranches turn each real swing into several filled orders,
-//         which is what clears the 20-trade bar without chasing noise.
+//   CORE  Three tranches of 3% of equity per symbol (first tradable
+//         batch, then 3 and 6 hours later), held to the end of the
+//         window. Twelve trades, no timing risk, a third of the book
+//         riding whatever drift the window has.
+//   SWING On a dip of 0.50% or more under a symbol's 120-bar high it
+//         buys 22.5% of equity, and 22.5% more fifteen bars later if the
+//         swing is still open (dollar-cost averaging into the dip
+//         instead of one full-size print). It sells in thirds at
+//         +1.0%, +2.0% and +3.0% over its average entry; a fall of
+//         1.5% under entry sells the whole swing. When several symbols
+//         dip on the same bar the deepest dip is bought first, so the
+//         cash constraint binds on the shallowest signal, not on
+//         iteration order. No new swing opens in the last two hours.
 //
 // Bookkeeping is kept from the fills the harness reports, never from
 // assumed prices: a swing's average entry price is the quantity-weighted
 // mean of its actual fill prices, and a tranche advances only when its
-// sell is confirmed filled, so a rejected order is simply retried on
-// the next bar while its condition still holds.
+// sell is confirmed filled, so a rejected order is simply retried on the
+// next bar while its condition still holds. Every buy is capped by the
+// cash on hand and by the headroom under the 50%-of-equity position cap,
+// so the core and a swing in the same symbol never breach it together.
 
-import { BPS, runBars, type BarsState, type BuyInput, type Fill, type SellInput } from './vendor/makefun-bars.ts';
+import { BPS, runBars, type BuyInput, type Fill, type SellInput } from './vendor/makefun-bars.ts';
 
 const LOOKBACK_BARS = 120;
-const DIP_BPS = 25; // 0.25% under the 120-bar high
-const ADD_DIP_BPS = 80; // 0.8% under the swing's entry price
-const TP1_BPS = 100;
-const TP2_BPS = 200;
-const TP3_BPS = 300;
-const SL_BPS = 150;
-const CORE_BPS = 625; // 6.25% of equity per symbol per tranche (two tranches)
-const SWING_BPS = 2000; // 20% of equity
-const ADD_BPS = 1000; // 10% of equity
-const CORE_SECOND_SEQ = 180; // second core tranche goes in 3 hours later
-const STOP_ENTER_SEQ = 1380;
+const DIP_BPS = 50; // 0.50% under the 120-bar high
+const TP_BPS = [100, 200, 300]; // sell a third at +1%, half the rest at +2%, the rest at +3%
+const SL_BPS = 150; // 1.5% under average entry
+const CORE_BPS = 300; // 3% of equity per symbol per tranche (three tranches)
+const CORE_TRANCHES = 3;
+const CORE_GAP_SEQ = 180; // core tranches land 3 hours apart
+const SWING_BPS = 2250; // 22.5% of equity per swing tranche (two tranches)
+const SWING_SECOND_GAP = 15; // second swing tranche 15 bars after entry
+const STOP_ENTER_SEQ = 1320; // no new swing in the last two hours
 const MAX_SLIPPAGE_BPS = 150;
 const MIN_STAKE = 20_000_000n; // $20 in micro-USDC
 
@@ -47,32 +52,31 @@ interface Swing {
   qty: bigint;
   avgPrice: number;
   stage: number;
-  added: boolean;
+  entrySeq: number;
+  secondBought: boolean;
 }
 
 interface SymState {
   closes: number[];
-  coreQty: bigint;
   swing: Swing | null;
 }
 
 const syms = new Map<string, SymState>();
-let coreBought = false;
-let coreSecondBought = false;
+let coreTranchesBought = 0;
 let nextId = 1;
 
-type PendingKind = 'core' | 'buy' | 'add' | 's1' | 's2' | 's3' | 'sl';
-const pending = new Map<string, { kind: PendingKind; symbol: string }>();
+type PendingKind = 'core' | 'buy' | 'buy2' | 's1' | 's2' | 's3' | 'sl';
+const pending = new Map<string, { kind: PendingKind; symbol: string; seq: number }>();
 
-function idFor(kind: PendingKind, symbol: string): string {
+function idFor(kind: PendingKind, symbol: string, seq: number): string {
   const id = `o${nextId++}`;
-  pending.set(id, { kind, symbol });
+  pending.set(id, { kind, symbol, seq });
   return id;
 }
 
 function stateFor(symbol: string): SymState {
   let s = syms.get(symbol);
-  if (s === undefined) syms.set(symbol, (s = { closes: [], coreQty: 0n, swing: null }));
+  if (s === undefined) syms.set(symbol, (s = { closes: [], swing: null }));
   return s;
 }
 
@@ -93,27 +97,23 @@ function applyFills(fills: Fill[]): void {
     const qty = BigInt(f.qty);
     const price = Number(f.price);
     if (p.kind === 'core') {
-      s.coreQty += qty;
+      // Core is held to the end; nothing to track beyond the position
+      // the harness itself reports.
     } else if (p.kind === 'buy') {
-      s.swing = { qty, avgPrice: price, stage: 0, added: false };
-    } else if (p.kind === 'add') {
+      s.swing = { qty, avgPrice: price, stage: 0, entrySeq: p.seq, secondBought: false };
+    } else if (p.kind === 'buy2') {
       const sw = s.swing;
       if (sw === null) continue;
       const total = sw.qty + qty;
       sw.avgPrice = (Number(sw.qty) * sw.avgPrice + Number(qty) * price) / Number(total);
       sw.qty = total;
-      sw.added = true;
-    } else if (p.kind === 's1' || p.kind === 's2') {
-      const sw = s.swing;
-      if (sw === null) continue;
-      sw.qty -= qty;
-      if (sw.qty <= 0n) s.swing = null;
-      else sw.stage += 1;
+      sw.secondBought = true;
     } else {
       const sw = s.swing;
       if (sw === null) continue;
       sw.qty -= qty;
       if (sw.qty <= 0n) s.swing = null;
+      else if (p.kind === 's1' || p.kind === 's2') sw.stage += 1;
     }
   }
 }
@@ -142,58 +142,68 @@ await runBars({
     const { caps, fees } = state.hello;
     const orders: (SellInput | BuyInput)[] = [];
     let cash = state.cash;
+    const minNotional = BigInt(fees.min_notional_quote_units);
 
-    // Core: 6.25% per symbol on the first tradable batch (dollar-cost
-    // average), the second 6.25% three hours later, then held to the end.
-    if (!coreBought || (!coreSecondBought && batch.seq >= CORE_SECOND_SEQ)) {
-      if (!coreBought) coreBought = true;
-      else coreSecondBought = true;
-      for (const { symbol } of state.hello.symbols) {
-        const slice = (BigInt(CORE_BPS) * state.equity) / BPS;
-        if (slice < MIN_STAKE || slice < BigInt(fees.min_notional_quote_units)) continue;
-        if (cash < slice) continue;
-        orders.push({ side: 'buy', symbol, client_id: idFor('core', symbol), notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        cash -= slice;
+    // A buy slice bounded by the cash on hand and by the headroom under
+    // the position cap, counting orders already queued in this reply.
+    const queuedBuy = new Map<string, bigint>();
+    const buySlice = (symbol: string, wantBps: number): bigint => {
+      let slice = (BigInt(wantBps) * state.equity) / BPS;
+      const pos = state.positions.get(symbol);
+      const held = pos === undefined ? 0n : state.value(symbol, pos.qty);
+      const headroom = (BigInt(caps.max_weight_bps) * state.equity) / BPS - held - (queuedBuy.get(symbol) ?? 0n);
+      if (slice > headroom) slice = headroom;
+      if (slice > cash) slice = cash;
+      return slice;
+    };
+    const queueBuy = (kind: PendingKind, symbol: string, wantBps: number): boolean => {
+      const slice = buySlice(symbol, wantBps);
+      if (slice < MIN_STAKE || slice < minNotional) return false;
+      orders.push({ side: 'buy', symbol, client_id: idFor(kind, symbol, batch.seq), notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      cash -= slice;
+      queuedBuy.set(symbol, (queuedBuy.get(symbol) ?? 0n) + slice);
+      return true;
+    };
+
+    // Core: 3% per symbol on the first tradable batch, again 3 and 6
+    // hours later, then held to the end.
+    if (coreTranchesBought < CORE_TRANCHES && batch.seq >= coreTranchesBought * CORE_GAP_SEQ) {
+      coreTranchesBought += 1;
+      for (const { symbol } of state.hello.symbols) queueBuy('core', symbol, CORE_BPS);
+    }
+
+    // Open swings first: tranche take-profits, then the stop, then the
+    // second entry tranche.
+    for (const { symbol } of state.hello.symbols) {
+      const s = syms.get(symbol);
+      if (s === undefined || s.closes.length === 0 || s.swing === null) continue;
+      const close = s.closes[s.closes.length - 1]!;
+      const sw = s.swing;
+      const tp = TP_BPS[Math.min(sw.stage, TP_BPS.length - 1)]!;
+      if (close * 10000 >= sw.avgPrice * (10000 + tp)) {
+        const kind: PendingKind = sw.stage === 0 ? 's1' : sw.stage === 1 ? 's2' : 's3';
+        orders.push({ side: 'sell', symbol, client_id: idFor(kind, symbol, batch.seq), qty: trancheQty(sw, sw.stage), max_slippage_bps: MAX_SLIPPAGE_BPS });
+      } else if (close * 10000 <= sw.avgPrice * (10000 - SL_BPS)) {
+        orders.push({ side: 'sell', symbol, client_id: idFor('sl', symbol, batch.seq), qty: sw.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      } else if (!sw.secondBought && batch.seq - sw.entrySeq >= SWING_SECOND_GAP) {
+        if (!queueBuy('buy2', symbol, SWING_BPS)) sw.secondBought = true;
       }
     }
 
-    for (const { symbol } of state.hello.symbols) {
-      const s = syms.get(symbol);
-      if (s === undefined || s.closes.length === 0) continue;
-      const close = s.closes[s.closes.length - 1]!;
-      const sw = s.swing;
-      if (sw !== null) {
-        // Exits first: tranche take-profits, then the stop, then the add.
-        const tp = sw.stage === 0 ? TP1_BPS : sw.stage === 1 ? TP2_BPS : TP3_BPS;
-        if (close * 10000 >= sw.avgPrice * (10000 + tp)) {
-          const q = trancheQty(sw, sw.stage);
-          const kind: PendingKind = sw.stage === 0 ? 's1' : sw.stage === 1 ? 's2' : 's3';
-          orders.push({ side: 'sell', symbol, client_id: idFor(kind, symbol), qty: q, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        } else if (close * 10000 <= sw.avgPrice * (10000 - SL_BPS)) {
-          orders.push({ side: 'sell', symbol, client_id: idFor('sl', symbol), qty: sw.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        } else if (!sw.added && close * 10000 <= sw.avgPrice * (10000 - ADD_DIP_BPS)) {
-          let slice = (BigInt(ADD_BPS) * state.equity) / BPS;
-          if (cash < slice) slice = cash;
-          if (slice >= MIN_STAKE && slice >= BigInt(fees.min_notional_quote_units)) {
-            orders.push({ side: 'buy', symbol, client_id: idFor('add', symbol), notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS });
-            cash -= slice;
-          }
+    // New swings: deepest dip first.
+    if (batch.seq < STOP_ENTER_SEQ) {
+      const candidates: { symbol: string; depth: number }[] = [];
+      for (const { symbol } of state.hello.symbols) {
+        const s = syms.get(symbol);
+        if (s === undefined || s.swing !== null || s.closes.length < LOOKBACK_BARS) continue;
+        const close = s.closes[s.closes.length - 1]!;
+        const hi = rollingHigh(s);
+        if (hi > 0 && close * 10000 <= hi * (10000 - DIP_BPS)) {
+          candidates.push({ symbol, depth: 1 - close / hi });
         }
-        continue;
       }
-      // No swing held: enter on a dip under the rolling high.
-      if (batch.seq >= STOP_ENTER_SEQ) continue;
-      if (s.closes.length < LOOKBACK_BARS) continue;
-      const hi = rollingHigh(s);
-      if (hi > 0 && close * 10000 <= hi * (10000 - DIP_BPS)) {
-        let slice = (BigInt(SWING_BPS) * state.equity) / BPS;
-        const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
-        if (slice > byWeight) slice = byWeight;
-        if (cash < slice) slice = cash;
-        if (slice < MIN_STAKE || slice < BigInt(fees.min_notional_quote_units)) continue;
-        orders.push({ side: 'buy', symbol, client_id: idFor('buy', symbol), notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS });
-        cash -= slice;
-      }
+      candidates.sort((a, b) => b.depth - a.depth);
+      for (const { symbol } of candidates) queueBuy('buy', symbol, SWING_BPS);
     }
     return orders.slice(0, caps.max_orders_per_bar);
   },
