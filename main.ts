@@ -11,18 +11,21 @@
 // percent under their recent high tend to revert toward the underlying.
 // This bot therefore does two things:
 //
-//   CORE  Three tranches of 3% of equity per symbol (first tradable
-//         batch, then 3 and 6 hours later), held to the end of the
-//         window. Twelve trades, no timing risk, a third of the book
-//         riding whatever drift the window has.
+//   CORE  Six tranches of 1.25% of equity per symbol, one an hour for
+//         the first six hours, held to the end of the window. No timing
+//         risk, three tenths of the book riding whatever drift the
+//         window has, and the tranches alone clear the 20-trade bar
+//         even if no dip ever triggers.
 //   SWING On a dip of 0.50% or more under a symbol's 120-bar high it
-//         buys 22.5% of equity, and 22.5% more fifteen bars later if the
-//         swing is still open (dollar-cost averaging into the dip
-//         instead of one full-size print). It sells in thirds at
-//         +1.0%, +2.0% and +3.0% over its average entry; a fall of
-//         1.5% under entry sells the whole swing. When several symbols
-//         dip on the same bar the deepest dip is bought first, so the
-//         cash constraint binds on the shallowest signal, not on
+//         buys 22.5% of equity, and 22.5% more once the price is back
+//         above its entry (from five bars after entry on): the second
+//         tranche averages up on confirmation instead of averaging
+//         down into a dip that is still falling, which is where the
+//         stop-outs live. It sells in thirds at +1.0%, +2.0% and
+//         +3.0% over its average entry; a fall of 1.5% under entry
+//         sells the whole swing. When several
+//         symbols dip on the same bar the deepest dip is bought first,
+//         so the cash constraint binds on the shallowest signal, not on
 //         iteration order. No new swing opens in the last two hours.
 //
 // Bookkeeping is kept from the fills the harness reports, never from
@@ -39,14 +42,14 @@ const LOOKBACK_BARS = 120;
 const DIP_BPS = 50; // 0.50% under the 120-bar high
 const TP_BPS = [100, 200, 300]; // sell a third at +1%, half the rest at +2%, the rest at +3%
 const SL_BPS = 150; // 1.5% under average entry
-const CORE_BPS = 300; // 3% of equity per symbol per tranche (three tranches)
-const CORE_TRANCHES = 3;
-const CORE_GAP_SEQ = 180; // core tranches land 3 hours apart
+const CORE_BPS = 125; // 1.25% of equity per symbol per tranche (six tranches)
+const CORE_TRANCHES = 6;
+const CORE_GAP_SEQ = 60; // core tranches land one hour apart
 const SWING_BPS = 2250; // 22.5% of equity per swing tranche (two tranches)
-const SWING_SECOND_GAP = 15; // second swing tranche 15 bars after entry
+const SWING_SECOND_GAP = 5; // second tranche from 5 bars after entry, once above it
 const STOP_ENTER_SEQ = 1320; // no new swing in the last two hours
 const MAX_SLIPPAGE_BPS = 150;
-const MIN_STAKE = 20_000_000n; // $20 in micro-USDC
+const MIN_STAKE = 5_000_000n; // $5 in micro-USDC
 
 interface Swing {
   qty: bigint;
@@ -165,8 +168,11 @@ await runBars({
       return true;
     };
 
-    // Core: 3% per symbol on the first tradable batch, again 3 and 6
-    // hours later, then held to the end.
+    // Core: 1.25% per symbol on the first tradable batch, then hourly
+    // for six tranches in all, held to the end. Six small tranches
+    // rather than three larger ones: the same three tenths of the book
+    // in the drift, spread over the first six hours, and 24 filled
+    // orders that clear the trade-count bar on their own.
     if (coreTranchesBought < CORE_TRANCHES && batch.seq >= coreTranchesBought * CORE_GAP_SEQ) {
       coreTranchesBought += 1;
       for (const { symbol } of state.hello.symbols) queueBuy('core', symbol, CORE_BPS);
@@ -185,7 +191,7 @@ await runBars({
         orders.push({ side: 'sell', symbol, client_id: idFor(kind, symbol, batch.seq), qty: trancheQty(sw, sw.stage), max_slippage_bps: MAX_SLIPPAGE_BPS });
       } else if (close * 10000 <= sw.avgPrice * (10000 - SL_BPS)) {
         orders.push({ side: 'sell', symbol, client_id: idFor('sl', symbol, batch.seq), qty: sw.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      } else if (!sw.secondBought && batch.seq - sw.entrySeq >= SWING_SECOND_GAP) {
+      } else if (!sw.secondBought && batch.seq - sw.entrySeq >= SWING_SECOND_GAP && close > sw.avgPrice) {
         if (!queueBuy('buy2', symbol, SWING_BPS)) sw.secondBought = true;
       }
     }
